@@ -846,6 +846,7 @@
   dev_set_threaded
   dma_map_page_attrs
   dma_unmap_page_attrs
+  enable_delayed_work
   idr_get_next
   ieee80211_beacon_loss
   ieee80211_calc_rx_airtime
@@ -1031,6 +1032,7 @@
 # required by snd-aloop.ko
   devm_kstrdup
   hrtimer_try_to_cancel
+  kstrdup
   snd_card_ref
   snd_card_rw_proc_new
   snd_ctl_boolean_mono_info
@@ -1318,6 +1320,7 @@
   _find_next_bit
   flow_keys_basic_dissector
   __folio_put
+  ipv6_find_hdr
   __napi_alloc_frag_align
   napi_alloc_skb
   napi_consume_skb
@@ -1370,6 +1373,7 @@
   virtqueue_reset
   virtqueue_resize
   virtqueue_unmap_single_attrs
+  __vlan_get_protocol_offset
   xdp_convert_zc_to_xdp_frame
   xdp_do_flush
   xdp_do_redirect
