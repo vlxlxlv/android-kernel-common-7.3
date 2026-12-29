@@ -4813,7 +4813,7 @@ struct gpio_desc *gpiod_find_and_request(struct device *consumer,
 			 * we only knew the consumer's fwnode.
 			 */
 			ret = gpio_shared_add_proxy_lookup(consumer, fwnode,
-							   con_id, lookupflags);
+							   con_id, idx, lookupflags);
 			if (ret)
 				return ERR_PTR(ret);
 

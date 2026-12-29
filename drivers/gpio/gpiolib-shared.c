@@ -35,6 +35,8 @@ struct gpio_shared_ref {
 	/* GPIO flags this consumer uses for the request. */
 	enum gpiod_flags flags;
 	char *con_id;
+	/* Index of this consumer reference in its GPIO property. */
+	unsigned int index;
 	int dev_id;
 	/* Protects the auxiliary device struct and the lookup table. */
 	struct mutex lock;
@@ -51,8 +53,6 @@ struct gpio_shared_entry {
 	struct fwnode_handle *fwnode;
 	/* Hardware offset of the GPIO within its chip. */
 	unsigned int offset;
-	/* Index in the property value array. */
-	size_t index;
 	/* Synchronizes the modification of shared_desc and offset. */
 	struct mutex lock;
 	struct gpio_shared_desc *shared_desc;
@@ -79,7 +79,7 @@ gpio_shared_find_entry(struct fwnode_handle *controller_node,
 }
 
 static struct gpio_shared_ref *gpio_shared_make_ref(struct fwnode_handle *fwnode,
-						    const char *con_id,
+						    const char *con_id, unsigned int index,
 						    enum gpiod_flags flags)
 {
 	char *con_id_cpy __free(kfree) = NULL;
@@ -99,6 +99,7 @@ static struct gpio_shared_ref *gpio_shared_make_ref(struct fwnode_handle *fwnode
 		return NULL;
 
 	ref->flags = flags;
+	ref->index = index;
 	ref->con_id = no_free_ptr(con_id_cpy);
 	ref->fwnode = fwnode;
 	lockdep_register_key(&ref->lock_key);
@@ -118,7 +119,7 @@ static int gpio_shared_setup_reset_proxy(struct gpio_shared_entry *entry,
 			return 0;
 	}
 
-	ref = gpio_shared_make_ref(NULL, "reset", flags);
+	ref = gpio_shared_make_ref(NULL, "reset", 0, flags);
 	if (!ref)
 		return -ENOMEM;
 
@@ -233,7 +234,6 @@ static int gpio_shared_of_traverse(struct device_node *curr)
 
 				entry->fwnode = fwnode_handle_get(fwnode);
 				entry->offset = offset;
-				entry->index = count;
 				INIT_LIST_HEAD(&entry->refs);
 				mutex_init(&entry->lock);
 
@@ -263,7 +263,7 @@ static int gpio_shared_of_traverse(struct device_node *curr)
 
 			struct fwnode_handle *curr_fwnode =
 				fwnode_handle_get(of_fwnode_handle(curr));
-			ref = gpio_shared_make_ref(curr_fwnode, con_id, args.args[1]);
+			ref = gpio_shared_make_ref(curr_fwnode, con_id, i, args.args[1]);
 			if (!ref) {
 				fwnode_handle_put(curr_fwnode);
 				return -ENOMEM;
@@ -447,7 +447,8 @@ static bool gpio_shared_dev_is_reset_gpio(struct device *consumer,
 #endif /* CONFIG_RESET_GPIO */
 
 int gpio_shared_add_proxy_lookup(struct device *consumer, struct fwnode_handle *fwnode,
-				 const char *con_id, unsigned long lflags)
+				 const char *con_id, unsigned int index,
+				 unsigned long lflags)
 {
 	struct gpio_shared_entry *entry;
 	struct gpio_shared_ref *ref;
@@ -473,6 +474,9 @@ int gpio_shared_add_proxy_lookup(struct device *consumer, struct fwnode_handle *
 			    (con_id && ref->con_id && strcmp(con_id, ref->con_id) != 0))
 				continue;
 
+			if (ref->index != index)
+				continue;
+
 			/* We've already done that on a previous request. */
 			if (ref->lookup)
 				return 0;
@@ -496,8 +500,8 @@ int gpio_shared_add_proxy_lookup(struct device *consumer, struct fwnode_handle *
 			if (!lookup->dev_id)
 				return -ENOMEM;
 
-			lookup->table[0] = GPIO_LOOKUP(no_free_ptr(key), 0,
-						       ref->con_id, lflags);
+			lookup->table[0] = GPIO_LOOKUP_IDX(no_free_ptr(key), 0,
+							   ref->con_id, ref->index, lflags);
 
 			ref->lookup = no_free_ptr(lookup);
 			gpiod_add_lookup_table(ref->lookup);
