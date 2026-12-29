@@ -18,6 +18,9 @@
 #include <trace/events/f2fs.h>
 #include "segment.h"
 
+/* check the node cache limit once per this many cached entries */
+#define NODE_CACHE_CHECK_INTERVAL	64
+
 static void f2fs_free_cache(struct f2fs_cached_block *entry);
 
 void f2fs_cache_wait_writeback_cond(struct f2fs_cached_block *entry,
@@ -197,7 +200,8 @@ static struct f2fs_cached_block *f2fs_create_cache(
 {
 	struct f2fs_sb_info *sbi = cache->sbi;
 	struct f2fs_cached_block *entry;
-	unsigned int flags = GFP_NOFS;
+	/* clean entries are freed by f2fs shrinker, account them as reclaimable */
+	unsigned int flags = GFP_NOFS | __GFP_RECLAIMABLE;
 
 	if (index == ULONG_MAX)
 		return ERR_PTR(-ERANGE);
@@ -313,6 +317,15 @@ repeat:
 
 	if (!create)
 		return ERR_PTR(-ENOENT);
+
+	/*
+	 * f2fs_balance_fs_bg() only bounds the node cache on update paths, so a
+	 * read-only walk of the whole tree can grow it without limit.
+	 */
+	if (cache == NODE_CACHE(cache->sbi) &&
+	    !(READ_ONCE(cache->num_entries) % NODE_CACHE_CHECK_INTERVAL) &&
+	    !f2fs_available_free_memory(cache->sbi, NODE_BLOCK))
+		f2fs_shrink_node_cache(cache->sbi, METADATA_CACHE_SHRINK_NUMBER);
 
 	new = f2fs_create_cache(cache, index, nofail);
 	if (IS_ERR(new))
