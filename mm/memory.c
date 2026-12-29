@@ -76,6 +76,9 @@
 #include <linux/ptrace.h>
 #include <linux/vmalloc.h>
 #include <linux/sched/sysctl.h>
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+#include <linux/susfs_def.h>
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 #include <linux/pgalloc.h>
 #include <linux/uaccess.h>
 
@@ -7327,6 +7330,12 @@ static int __access_remote_vm(struct mm_struct *mm, unsigned long addr,
 				break;
 		} else {
 			folio = page_folio(page);
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+			if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {
+				folio_put(folio);
+				break;
+			}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 			bytes = len;
 			offset = addr & (PAGE_SIZE-1);
 			if (bytes > PAGE_SIZE-offset)

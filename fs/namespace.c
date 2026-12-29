@@ -34,6 +34,16 @@
 #include <linux/mnt_idmapping.h>
 #include <linux/pidfs.h>
 #include <linux/nstree.h>
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs.h>
+#endif // #ifdef CONFIG_KSU_SUSFS
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+extern bool susfs_is_current_ksu_domain(void);
+extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+
+#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
+#endif /* CONFIG_KSU_SUSFS_SUS_MOUNT */
+
 
 #include "pnode.h"
 #include "internal.h"
@@ -236,8 +246,46 @@ static int mnt_alloc_id(struct mount *mnt)
 	return res;
 }
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+/*
+ * Mounts made by a ksu process get a legacy ID from DEFAULT_KSU_MNT_ID up.
+ * Unique mount IDs share the upstream counter under mnt_id_xa's lock. A
+ * separate counter added to the current value can collide with a later normal
+ * allocation and break the ordering relied on by statmount and listmount.
+ */
+static int susfs_mnt_alloc_id(struct mount *mnt)
+{
+	int res;
+
+	xa_lock(&mnt_id_xa);
+	res = __xa_alloc(&mnt_id_xa, &mnt->mnt_id, mnt,
+			 XA_LIMIT(DEFAULT_KSU_MNT_ID, INT_MAX), GFP_KERNEL);
+	if (!res)
+		mnt->mnt_id_unique = ++mnt_id_ctr;
+	xa_unlock(&mnt_id_xa);
+	return res;
+}
+
+/*
+ * A namespace unshared by a ksu process repeats the IDs of the original mounts.
+ * The ID belongs to the original, so mark the copy: mnt_free_id() must not free it.
+ */
+static void susfs_mnt_reuse_id(struct mount *mnt, int old_mnt_id)
+{
+	xa_lock(&mnt_id_xa);
+	mnt->mnt_id = old_mnt_id;
+	mnt->mnt_id_unique = ++mnt_id_ctr;
+	xa_unlock(&mnt_id_xa);
+	mnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
+}
+#endif /* CONFIG_KSU_SUSFS_SUS_MOUNT */
+
 static void mnt_free_id(struct mount *mnt)
 {
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (unlikely(mnt->mnt.mnt_flags & VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT))
+		return;
+#endif /* CONFIG_KSU_SUSFS_SUS_MOUNT */
 	xa_erase(&mnt_id_xa, mnt->mnt_id);
 }
 
@@ -246,7 +294,25 @@ static void mnt_free_id(struct mount *mnt)
  */
 static int mnt_alloc_group_id(struct mount *mnt)
 {
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	int res;
+
+	/* - mnt_alloc_group_id will unlikely get called after screen is unlocked on reboot,
+	 *   so here we can persistently check if current is ksu domain, and assign a sus
+	 *   mnt_group_id if so.
+	 * - Also we can re-use the original mnt_group_ida so there is no need to use
+	 *   another ida nor hook the mnt_release_group_id() function.
+	 */
+	if (susfs_is_current_ksu_domain()) {
+		res = ida_alloc_min(&mnt_group_ida, DEFAULT_KSU_MNT_GROUP_ID, GFP_KERNEL);
+		goto bypass_orig_flow;
+	}
+
+	res = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);
+bypass_orig_flow:
+#else
 	int res = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 
 	if (res < 0)
 		return res;
@@ -311,7 +377,14 @@ int mnt_get_count(struct mount *mnt)
 #endif
 }
 
-static struct mount *alloc_vfsmnt(const char *name)
+enum susfs_mnt_id_type {
+	SUSFS_MNT_ID_LEGIT,
+	SUSFS_MNT_ID_SUS,
+	SUSFS_MNT_ID_REUSE,
+};
+
+static struct mount *__alloc_vfsmnt(const char *name,
+				    enum susfs_mnt_id_type id_type, int old_mnt_id)
 {
 	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
 	if (mnt) {
@@ -321,7 +394,15 @@ static struct mount *alloc_vfsmnt(const char *name)
 		if (!mnt->mnt_cover)
 			goto out_free_cache;
 
-		err = mnt_alloc_id(mnt);
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+		if (id_type == SUSFS_MNT_ID_REUSE) {
+			susfs_mnt_reuse_id(mnt, old_mnt_id);
+			err = 0;
+		} else if (id_type == SUSFS_MNT_ID_SUS) {
+			err = susfs_mnt_alloc_id(mnt);
+		} else
+#endif
+			err = mnt_alloc_id(mnt);
 		if (err)
 			goto out_free_cache;
 
@@ -373,6 +454,11 @@ out_free_cache:
 	kfree(mnt->mnt_cover);
 	kmem_cache_free(mnt_cache, mnt);
 	return NULL;
+}
+
+static struct mount *alloc_vfsmnt(const char *name)
+{
+	return __alloc_vfsmnt(name, SUSFS_MNT_ID_LEGIT, 0);
 }
 
 /*
@@ -836,7 +922,12 @@ struct mount *__lookup_mnt(struct vfsmount *mnt, struct dentry *dentry)
 	struct mount *p;
 
 	hlist_for_each_entry_rcu(p, head, mnt_hash)
-		if (&p->mnt_parent->mnt == mnt && p->mnt_mountpoint == dentry)
+		if (&p->mnt_parent->mnt == mnt && p->mnt_mountpoint == dentry
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+		    && (!susfs_is_current_proc_umounted() ||
+			p->mnt_id < DEFAULT_KSU_MNT_ID)
+#endif
+		)
 			return p;
 	/* an unmounted mount keeps the covers its unmounted children left */
 	/* a lockless caller rechecks mount_lock after a miss, a stale flag is harmless */
@@ -1264,6 +1355,13 @@ struct vfsmount *vfs_create_mount(struct fs_context *fc)
 	if (!fc->root)
 		return ERR_PTR(-EINVAL);
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	/* No longer checked once /sdcard/Android is accessible, for performance */
+	if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted) &&
+	    susfs_is_current_ksu_domain())
+		mnt = __alloc_vfsmnt(fc->source, SUSFS_MNT_ID_SUS, 0);
+	else
+#endif /* CONFIG_KSU_SUSFS_SUS_MOUNT */
 	mnt = alloc_vfsmnt(fc->source);
 	if (!mnt)
 		return ERR_PTR(-ENOMEM);
@@ -1331,14 +1429,55 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 {
 	struct mount *mnt;
 	int err;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	bool is_mnt_ksu_unshared = false;
+
+	// - We will just stop checking for ksu process if /sdcard/Android is accessible,
+	//   for the sake of performance
+	if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
+		// - If /sdcard/Android is still not accessible, we keep checking for mounts
+		//   mounted by ksu process
+		if (susfs_is_current_ksu_domain()) {
+			// - If it is unsharing, we re-use the old->mnt_id assign it for mnt->mnt_id directly
+			//   without going thru ida, but we need to set a bit VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT
+			//   on mnt->mnt.mnt_flags below, otherwise we find no other ways to identify if this
+			//   mnt->mnt_id is assigned without ida when it is being freed in mnt_free_id().
+			if (flag & CL_COPY_MNT_NS) {
+				mnt = __alloc_vfsmnt(old->mnt_devname, SUSFS_MNT_ID_REUSE,
+						     old->mnt_id);
+				is_mnt_ksu_unshared = true;
+				goto bypass_orig_flow;
+			}
+			// else we just go assign fake mnt_id starting with DEFAULT_KSU_MNT_ID
+			mnt = __alloc_vfsmnt(old->mnt_devname, SUSFS_MNT_ID_SUS, 0);
+			goto bypass_orig_flow;
+		}
+	}
+
+	// - We keep checking all processes and if old->mnt_id >= DEFAULT_KSU_MNT_ID,
+	//   go assign fake mnt_id starting with DEFAULT_KSU_MNT_ID
+	if (old->mnt_id >= DEFAULT_KSU_MNT_ID) {
+		mnt = __alloc_vfsmnt(old->mnt_devname, SUSFS_MNT_ID_SUS, 0);
+		goto bypass_orig_flow;
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 
 	mnt = alloc_vfsmnt(old->mnt_devname);
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+bypass_orig_flow:
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	if (!mnt)
 		return ERR_PTR(-ENOMEM);
 
 	mnt->mnt.mnt_flags = READ_ONCE(old->mnt.mnt_flags) &
 			     ~MNT_INTERNAL_FLAGS;
 	mnt->mnt_t_flags = old->mnt_t_flags & T_UNBINDABLE;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	/* The mark describes the ID of this mount, never inherit it. */
+	mnt->mnt.mnt_flags &= ~VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
+	if (unlikely(is_mnt_ksu_unshared))
+		mnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
+#endif /* CONFIG_KSU_SUSFS_SUS_MOUNT */
 
 	if (flag & (CL_SLAVE | CL_PRIVATE))
 		mnt->mnt_group_id = 0; /* not a peer of original */
@@ -1577,6 +1716,12 @@ static struct mount *mnt_find_id_at(struct mnt_namespace *ns, u64 mnt_id)
 			node = node->rb_right;
 		}
 	}
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (ret && ret->mnt_id >= DEFAULT_KSU_MNT_ID &&
+		susfs_is_current_proc_umounted())
+		return NULL;
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+
 	return ret;
 }
 
@@ -4428,6 +4573,10 @@ struct mnt_namespace *copy_mnt_ns(u64 flags, struct mnt_namespace *ns,
 	if (user_ns != ns->user_ns)
 		copy_flags |= CL_SLAVE;
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	copy_flags |= CL_COPY_MNT_NS;
+#endif
+
 	if (flags & CLONE_EMPTY_MNTNS)
 		new = clone_mnt(old, old->mnt.mnt_root, copy_flags);
 	else
@@ -6264,6 +6413,12 @@ static ssize_t do_listmount(struct klistmount *kls, bool reverse)
 			continue;
 		if (!is_path_reachable(r, r->mnt.mnt_root, &orig))
 			continue;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+		if (r && r->mnt_id >= DEFAULT_KSU_MNT_ID &&
+			susfs_is_current_proc_umounted())
+			continue;
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+
 		*mnt_ids = r->mnt_id_unique;
 		mnt_ids++;
 		nr_mnt_ids--;
@@ -6778,3 +6933,58 @@ static int __init init_fs_namespace_sysctls(void)
 fs_initcall(init_fs_namespace_sysctls);
 
 #endif /* CONFIG_SYSCTL */
+
+#ifdef CONFIG_KSU_SUSFS
+/* - To retrieve the non sus mnt_id from mount */
+int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt) {
+	struct mount *mnt = orig_mnt;
+	int mnt_id;
+
+	if (mnt->mnt_id < DEFAULT_KSU_MNT_ID)
+		return mnt->mnt_id;
+
+	lock_mount_hash();
+	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent && mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent) { }
+	mnt_id = mnt->mnt_id;
+	unlock_mount_hash();
+	return mnt_id;
+}
+
+/* - To retrieve the non sus mnt_id_unique from mount */
+u64 susfs_get_non_sus_mnt_id_unique_from_mnt(struct mount *orig_mnt) {
+	struct mount *mnt = orig_mnt;
+	u64 mnt_id_unique;
+
+	if (mnt->mnt_id < DEFAULT_KSU_MNT_ID)
+		return mnt->mnt_id_unique;
+
+	lock_mount_hash();
+	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent && mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent) { }
+	mnt_id_unique = mnt->mnt_id_unique;
+	unlock_mount_hash();
+	return mnt_id_unique;
+}
+
+/* - To retrieve the non sus vfsmount from vfsmount, takes a reference on &mnt->mnt and mnt->mnt.mnt_root */
+struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt) {
+	struct mount *mnt = real_mount(vfsmnt);
+
+	if (mnt->mnt_id < DEFAULT_KSU_MNT_ID) {
+		mntget(&mnt->mnt);
+		dget(mnt->mnt.mnt_root);
+		return &mnt->mnt;
+	}
+
+	lock_mount_hash();
+	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent && mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent) { }
+	mntget(&mnt->mnt);
+	if (!mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {
+		mntput(&mnt->mnt);
+		unlock_mount_hash();
+		return vfsmnt;
+	}
+	dget(mnt->mnt.mnt_root);
+	unlock_mount_hash();
+	return &mnt->mnt;
+}
+#endif // #ifdef CONFIG_KSU_SUSFS

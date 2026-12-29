@@ -72,6 +72,9 @@
 #include <linux/ksm.h>
 
 #include <linux/uaccess.h>
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs_def.h>
+#endif
 #include <asm/mmu_context.h>
 #include <asm/tlb.h>
 
@@ -1899,10 +1902,27 @@ out:
 	return retval;
 }
 
-static int do_execveat_common(int fd, struct filename *filename,
+#ifdef CONFIG_KSU_SUSFS
+extern struct static_key_true ksu_su_compat_enabled;
+extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
+			void *envp, int *flags);
+extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+				void *envp, int *flags);
+extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+				void *envp, int *flags, int *retval);
+#ifndef KSU_NO_PREINIT
+extern int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user);
+extern int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,
+				void *argv_user, void *envp_user,
+				int *flags, int *retval, int *preinit_fd);
+#endif // #ifndef KSU_NO_PREINIT
+#endif // #ifdef CONFIG_KSU_SUSFS
+
+static int do_execveat_once(int fd, struct filename *filename,
 			      struct user_arg_ptr argv,
 			      struct user_arg_ptr envp,
-			      int flags)
+			      int flags, bool *exec_committed)
 {
 	int retval;
 
@@ -1967,7 +1987,67 @@ static int do_execveat_common(int fd, struct filename *filename,
 			     current->comm, bprm->filename);
 	}
 
-	return bprm_execve(bprm);
+	retval = bprm_execve(bprm);
+	if (exec_committed)
+		*exec_committed = bprm->point_of_no_return;
+	return retval;
+}
+
+static int do_execveat_common(int fd, struct filename *filename,
+                             struct user_arg_ptr argv,
+                             struct user_arg_ptr envp, int flags)
+{
+#ifdef CONFIG_KSU_SUSFS
+	bool is_su_session = false;
+	bool exec_committed = false;
+	int retval;
+#ifndef KSU_NO_PREINIT
+	int preinit_fd = -1;
+#endif
+
+	if (IS_ERR(filename))
+		return PTR_ERR(filename);
+
+	/* Permission checks must not redirect execution or install su state. */
+	if (flags & AT_EXECVE_CHECK)
+		return do_execveat_once(fd, filename, argv, envp, flags, NULL);
+
+	/* The syscall's filename class retains ownership of this name buffer. */
+	if (likely(susfs_is_current_proc_no_su()))
+		goto exec_once;
+
+	if (static_branch_likely(&ksu_su_compat_enabled)) {
+		if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted))
+			is_su_session = !ksu_handle_execveat(&fd, &filename,
+							 &argv, &envp, &flags);
+		else
+			is_su_session = !ksu_handle_execveat_sucompat(&fd, &filename,
+								  &argv, &envp, &flags);
+	}
+
+#ifndef KSU_NO_PREINIT
+	if (unlikely(current->pid == 1) && !is_su_session &&
+	    (fd == AT_FDCWD || !(flags & AT_EMPTY_PATH)))
+		preinit_fd = ksu_setup_preinit_file(&filename, &argv);
+#endif
+
+exec_once:
+	/* Each attempt leaves its bprm class scope before a possible retry. */
+	retval = do_execveat_once(fd, filename, argv, envp, flags, &exec_committed);
+	if (unlikely(is_su_session))
+		ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp,
+						&flags, &retval);
+#ifndef KSU_NO_PREINIT
+	if (unlikely(preinit_fd > 0) &&
+	    ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp,
+					  &flags, &retval, &preinit_fd) &&
+	    !exec_committed)
+		retval = do_execveat_once(fd, filename, argv, envp, flags, NULL);
+#endif
+	return retval;
+#else
+	return do_execveat_once(fd, filename, argv, envp, flags, NULL);
+#endif
 }
 
 int kernel_execve(const char *kernel_filename,
